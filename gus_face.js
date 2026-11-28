@@ -52,7 +52,7 @@ const Scope = (() => {
     // decorative toggles still deserve a satisfying flip (the MIC and
     // LOCAL/REMOTE switches are real — the page wires those itself)
     document.querySelectorAll(
-      ".toggle:not(#micToggle):not(#lineToggle):not(#lampToggle):not(#calToggle)"
+      ".toggle:not(#micToggle):not(#lampToggle):not(#calToggle)"
     ).forEach(el => el.addEventListener("click", () => el.classList.toggle("on")));
     // face-catalog preview: open http://localhost:5178/?faces to cycle every
     // expression on a dead scope (no mic, no brain) — for tuning the look
@@ -1027,7 +1027,11 @@ const Scope = (() => {
     hide();   // hide() itself keeps a video's spot now — see below
   }
 
+  let lastShown = "";
+  function shown() { return document.getElementById("viewer").classList.contains("hidden") ? "" : lastShown; }
+  let showGen = 0;        // every show() bumps it: a delayed hide (stageLeave) never closes something newer
   function show(args) {
+    showGen++;
     const tokens = args.trim().split(/\s+/);
     const opts = {};
     while (tokens.length > 1
@@ -1042,6 +1046,7 @@ const Scope = (() => {
     }
     let target = tokens.join(" ");
     if (!target) return;
+    lastShown = target;            // E-19: what is up, so the zoom timer takes down only its own picture
     // a trailing #N is the money jump (open on stage N) — lift it into the
     // page= machinery BEFORE path-building, or encodeURIComponent bakes the
     // "#" into the filename and the card 404s into the missing-card frame
@@ -1263,7 +1268,9 @@ const Scope = (() => {
     // whoever shot it, and a trainer deck carries its own display
     // instructions. Anything self-directing (an .html card walks its own
     // stages) is left alone for the same reason.
-    if ((opts.full || isFlatDoc(target)) && !prez.on) {
+    // On tape every picture goes full screen (Brad 11-24): the viewers never see it small on his glass, because
+    // they never see his glass at all (the stage beat below; rig/stage.py).
+    if ((opts.full || isFlatDoc(target) || window.__onTape) && !prez.on) {
       // borrow the presentation stage without the clicker: the page owns
       // the whole frame until [hide] hands it back
       growToFrame();
@@ -1412,6 +1419,12 @@ const Scope = (() => {
   }
 
   function hide() {
+    if (!document.body.classList.contains("presenting")) return hideNow();
+    const g = showGen;
+    stageLeave(() => { if (g === showGen) hideNow(); });
+  }
+
+  function hideNow() {
     const viewer = document.getElementById("viewer");
     if (viewer.classList.contains("hidden")) return;
     // A playing YouTube clip is PARKED by hide, never destroyed — Brad's
@@ -1503,6 +1516,18 @@ const Scope = (() => {
     growToFrame();
   }
 
+  // A demo goes straight to the whole frame (Brad 11-13): no pin to the glass, no grow.
+  function fullFrameNow() {
+    const viewer = document.getElementById("viewer");
+    if (viewer.classList.contains("hidden")) return;
+    viewer.classList.remove("handed", "growing");
+    viewer.classList.add("stage");
+    viewer.style.transform = "none";
+    document.body.classList.add("presenting");
+    prez.handed = false;
+    wlogScope("full frame at once");
+  }
+
   // ── the push-in (Brad's standard, 2026-08-20) ────────────────────────────
   // "Our audience needs to see the details, not a giant busy page when a
   // specific section or part is the talking point."
@@ -1556,6 +1581,11 @@ const Scope = (() => {
   // is his, and Prez picks up exactly where it left off afterwards.
   function prezHandBack() {
     if (!prez.on || prez.handed) return;
+    stageLeave(prezHandBackNow, 1);
+  }
+
+  function prezHandBackNow() {
+    if (!prez.on || prez.handed) return;
     const viewer = document.getElementById("viewer");
     const r = prezFrame();
     viewer.classList.add("handed");
@@ -1596,21 +1626,18 @@ const Scope = (() => {
     prez.on = true; prez.held = false; prez.handed = false;
     prez.stage = jump ? parseInt(jump, 10) : 1;
     prez.target = target;
-    // it appears on his glass first, then takes the frame when he finishes
-    // the sentence he's introducing it with — or after five seconds, so a
-    // silent room never leaves it stranded on the small screen
-    if (prez.waiter) clearInterval(prez.waiter);
-    const t0 = Date.now();
-    prez.waiter = setInterval(() => {
-      const busy = window.GusVoiceBusy ? GusVoiceBusy() : false;
-      if (busy && Date.now() - t0 < 5000) return;
-      clearInterval(prez.waiter); prez.waiter = null;
-      prezGrow();
-    }, 200);
+    // 11-13 retest (Brad): "The demo should just run full screen, no scope involved." It used to open on his glass
+    // and grow out when he finished his sentence; now it takes the whole frame at once, no grow from the glass.
+    if (prez.waiter) { clearInterval(prez.waiter); prez.waiter = null; }
+    fullFrameNow();
     wlogScope("prez: started " + target);
   }
 
   function prezEnd() {
+    stageLeave(prezEndNow);
+  }
+
+  function prezEndNow() {
     if (prez.waiter) { clearInterval(prez.waiter); prez.waiter = null; }
     const viewer = document.getElementById("viewer");
     viewer.classList.remove("stage", "growing", "handed");
@@ -1700,10 +1727,42 @@ const Scope = (() => {
 
   function power(on) { powered = on; powerT = performance.now(); }
 
+  // ── THE STAGE BEAT (Brad 2026-11-24: "gus's scope screen ... are never shown") ─────────────────────────────────
+  // The copy of this screen in OBS is switched OFF. It is switched on only while this page keeps saying, five times a
+  // second, "a picture fills my whole screen right now" (rig/stage.py takes two in a row). "Full" means the viewer
+  // owns the frame and has finished growing, so the scope and its buttons are covered edge to edge. Before the page
+  // lets go of the frame - a hide, a demo handing the frame back to his face, a demo ending - it tells the rig FIRST
+  // and waits a quarter second, so the camera is back on air before the scope shows again. The answer says whether
+  // the tape is rolling (window.__onTape: every picture goes full screen on tape).
+  const STAGE_GROW_MS = 650, STAGE_LEAVE_MS = 250;
+  let stageFullSince = 0, stageLeaving = 0;
+  function stageFull() {
+    const v = document.getElementById("viewer");
+    const up = !!(v && !v.classList.contains("hidden") && !v.classList.contains("closing")
+                  && !v.classList.contains("handed") && document.body.classList.contains("presenting")
+                  && document.visibilityState === "visible" && Date.now() > stageLeaving);
+    if (!up) { stageFullSince = 0; return false; }
+    if (!stageFullSince) stageFullSince = Date.now();
+    return Date.now() - stageFullSince >= STAGE_GROW_MS;
+  }
+  function stageBeat() {
+    try {
+      fetch("/stage_beat?full=" + (stageFull() ? 1 : 0) + "&hold=" + (prez.on && prez.handed ? 1 : 0))
+        .then(r => r.json()).then(d => { window.__onTape = !!(d && d.tape); }).catch(() => {});
+    } catch (e) {}
+  }
+  setInterval(stageBeat, 200);
+  function stageLeave(fn, hold) {
+    if (!document.body.classList.contains("presenting")) return fn();
+    stageLeaving = Date.now() + STAGE_LEAVE_MS + 200;
+    try { fetch("/stage_beat?full=0&leaving=1&hold=" + (hold ? 1 : 0)).catch(() => {}); } catch (e) {}
+    setTimeout(fn, STAGE_LEAVE_MS);
+  }
+
   document.addEventListener("keydown", e => { if (e.key === "Escape") hide(); });
   document.addEventListener("DOMContentLoaded", init);
 
-  return { sink, cue, show, hide, park, power, hearBrad, knob, startle,
+  return { sink, cue, show, shown, hide, park, power, hearBrad, knob, startle,
            focus, growToFrame,   // the house camera move (Brad, 2026-08-20)
            thinking, // the page tells the face when the brain is working
            level: getRMS, // live voice level — crt.js drives the bezel glow
